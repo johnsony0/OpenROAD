@@ -1969,11 +1969,27 @@ void FlexDRWorker::route_queue_main(std::queue<RouteQueueEntry>& rerouteQueue)
                                  net->getNumReroutes())) {
         routeNet_hwTrial(net);
       }
+      // A* hardware commit: this route is the real one, with the accelerator
+      // standing in for each maze search (CPU path where it fails).
+      std::unique_ptr<HwTrialState> hwCommit;
+      if (astar_hw::commitEnabled(getDRIter())
+          && astar_hw::sampleNet(getDesign(),
+                                 net->getFrNet(),
+                                 getDRIter(),
+                                 getRouteBox(),
+                                 net->getNumReroutes())) {
+        hwCommit = hwCommitBegin(net);
+      }
       // route
       mazeNetInit(net);
       std::vector<FlexMazeIdx> paths;
       const int searchCountBefore = gridGraph_.getSearchCount();
+      hwTrial_ = hwCommit.get();
       bool isRouted = routeNet(net, paths);
+      hwTrial_ = nullptr;
+      if (hwCommit) {
+        hwCommit->row.hwRouted = isRouted;
+      }
       if (!isRouted) {
         if (router_cfg_->OUT_MAZE_FILE == std::string("")) {
           if (router_cfg_->VERBOSE > 0) {
@@ -2010,6 +2026,9 @@ void FlexDRWorker::route_queue_main(std::queue<RouteQueueEntry>& rerouteQueue)
         gcWorker_->setEnableSurgicalFix(true);
         gcWorker_->main();
         hwTrialRecordCpuRoute(net);
+        if (hwCommit) {
+          hwCommitRecordNet(net, *hwCommit);
+        }
         modEolCosts_poly(gcWorker_->getTargetNet(), ModCostType::addRouteShape);
         // write back GC patches
         drNet* currNet = net;

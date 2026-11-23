@@ -26,9 +26,17 @@ class frMarker;
 //
 // Environment:
 //   DRT_ASTAR_HW_OUT        output directory; the trial is off when unset
-//   DRT_ASTAR_HW_MODE       "trial" (default) or "record": record only writes
-//                           iters.csv timing/quality rows of a CPU-only run,
-//                           the baseline astar_hw_score.py --baseline reads
+//   DRT_ASTAR_HW_MODE       "trial" (default), "record" or "commit".
+//                           record only writes iters.csv timing/quality rows
+//                           of a CPU-only run, the baseline
+//                           astar_hw_score.py --baseline reads.
+//                           commit routes every sampled net once, for real,
+//                           with the accelerator standing in for the maze
+//                           search: each search's accelerator path is
+//                           committed when it is valid, and the CPU path of
+//                           the same search otherwise (fallback). The rest of
+//                           the router (rip-up, gc, patches, DB update) is the
+//                           normal CPU flow, and nothing is undone.
 //   DRT_ASTAR_HW_CMD        job command, called as
 //                             <cmd> --job D --prebuilt
 //                           (or, with DRT_ASTAR_HW_CONVERT=python,
@@ -70,6 +78,7 @@ struct Config
 {
   bool enabled = false;
   bool recordOnly = false;
+  bool commit = false;  // DRT_ASTAR_HW_MODE=commit
   std::string outDir;
   std::string cmd;
   double clkMhz = 100.0;
@@ -89,6 +98,8 @@ const Config& config();
 bool iterEnabled(int iter);
 // Nets of this iteration are trial-routed on the accelerator.
 bool trialEnabled(int iter);
+// Nets of this iteration are routed (committed) with accelerator paths.
+bool commitEnabled(int iter);
 // Scratch directory of one route box, holding its gg.txt and search jobs.
 std::string boxDir(int iter, const odb::Rect& routeBox);
 std::string forbiddenTablesPath();

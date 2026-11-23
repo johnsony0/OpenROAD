@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <list>
@@ -591,6 +592,10 @@ class FlexDRWorker
     std::string ggPath;
     std::string netTag;       // job directory prefix of this net
     std::string unsupported;  // non-empty: skip the accelerator, CPU only
+    // DRT_ASTAR_HW_MODE=commit: the route this state belongs to is the real
+    // one and is kept (see hwCommitBegin()).
+    bool commit = false;
+    std::chrono::steady_clock::time_point start;
   };
   HwTrialState* hwTrial_{nullptr};
   std::unique_ptr<astar_hw::NetRow> hwPendingNet_;
@@ -984,6 +989,14 @@ class FlexDRWorker
                          bool route_with_jumpers);
   // Called with the CPU route's gc markers in gcWorker_.
   void hwTrialRecordCpuRoute(drNet* net);
+  // A* hardware commit (DRT_ASTAR_HW_MODE=commit): state for routing `net`
+  // for real with routeNet_hwSearch() standing in for the A*, so each
+  // search's accelerator path is committed when valid and the CPU path of
+  // the same search otherwise. Nothing is undone.
+  std::unique_ptr<HwTrialState> hwCommitBegin(drNet* net);
+  // Called with the committed route's gc markers in gcWorker_; writes the
+  // nets.csv row (hw = cpu = the committed route).
+  void hwCommitRecordNet(drNet* net, HwTrialState& state);
   // Debug (DRT_ASTAR_HW_CHECK_RESTORE): order-independent hashes of every
   // worker structure a route can touch outside the grid graph, taken before
   // the trial and after its restore to find state the restore misses.

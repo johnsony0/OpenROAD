@@ -3,8 +3,19 @@
 # on one prepared design, optionally next to a CPU-only baseline run.
 #
 #   initialization/run_astar_hw_trial.sh [--baseline] [--no-trial] \
-#       [--platform nangate45] [--design gcd] [--threads 1] \
-#       [--baseline-threads N] [--out DIR]
+#       [--commit] [--cpu-threads "1 8 ..."] \
+#       [--platform nangate45|asap7|sky130|ispd18] [--design gcd] \
+#       [--threads 1] [--baseline-threads N] [--out DIR]
+#
+# --commit routes the design once for real with the accelerator replacing the
+# maze search (DRT_ASTAR_HW_MODE=commit): every search's accelerator path is
+# committed when valid, the CPU path otherwise; the CPU does everything else
+# (rip-up, DRC, patches, DB update). Results in <out>/commit.
+# --cpu-threads runs the same inputs CPU-only at each thread count
+# (<out>/cpu_t<N>, DRT_ASTAR_HW_MODE=record) for timing and quality.
+# --platform ispd18 reads src/drt/test/testcase/<design>/<design>.input.{lef,
+# def,guide} (download from https://www.ispd.cc/contests/18/), routes on
+# Metal1-Metal9 and treats regular nets tagged POWER/GROUND as signals.
 #
 # --baseline also runs the same inputs CPU-only (DRT_ASTAR_HW_MODE=record),
 # checks that the two runs committed the same routing (output DEF and DRC
@@ -39,6 +50,8 @@ baseline_threads=""
 out=""
 baseline=0
 trial=1
+commit=0
+cpu_threads=""
 while (($#)); do
   case "$1" in
     --platform) platform=$2; shift ;;
@@ -48,7 +61,9 @@ while (($#)); do
     --out) out=$2; shift ;;
     --baseline) baseline=1 ;;
     --no-trial) trial=0 ;;
-    -h|--help) sed -n '2,27p' "$0"; exit 0 ;;
+    --commit) commit=1 ;;
+    --cpu-threads) cpu_threads=$2; shift ;;
+    -h|--help) sed -n '2,41p' "$0"; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
   shift
@@ -65,12 +80,28 @@ case "$platform" in
   sky130)
     tech_lef="$root_dir/test/sky130hd/sky130hd.tlef"
     cell_lef="$root_dir/test/sky130hd/sky130hd_std_cell.lef" ;;
+  ispd18) ;;
   *) echo "Unsupported platform: $platform" >&2; exit 1 ;;
 esac
-input_dir="$input_root/$platform/$design"
-for f in "$input_dir/${design}_${platform}_preroute.def" \
-         "$input_dir/${design}_${platform}.route_guide"; do
-  [[ -f "$f" ]] || { echo "Missing $f (run run_drt_dump_sweep.sh first)" >&2; exit 1; }
+routing_layers=""
+signalize_pg=0
+if [[ $platform == ispd18 ]]; then
+  input_dir="$root_dir/src/drt/test/testcase/$design"
+  tech_lef="$input_dir/$design.input.lef"   # tech and cells in one LEF
+  cell_lef=""
+  input_def="$input_dir/$design.input.def"
+  input_guide="$input_dir/$design.input.guide"
+  routing_layers="Metal1-Metal9"
+  signalize_pg=1
+  missing_hint="download it from https://www.ispd.cc/contests/18/$design.tgz"
+else
+  input_dir="$input_root/$platform/$design"
+  input_def="$input_dir/${design}_${platform}_preroute.def"
+  input_guide="$input_dir/${design}_${platform}.route_guide"
+  missing_hint="run run_drt_dump_sweep.sh first"
+fi
+for f in "$tech_lef" "$input_def" "$input_guide"; do
+  [[ -f "$f" ]] || { echo "Missing $f ($missing_hint)" >&2; exit 1; }
 done
 
 # One TritonRoute run. $1 = label, $2 = output dir, $3 = trial|record,
@@ -92,8 +123,10 @@ run_drt() {
     DRT_VERBOSE="${DRT_VERBOSE:-1}" \
     DRT_TECH_LEF="$tech_lef" \
     DRT_CELL_LEF="$cell_lef" \
-    DRT_INPUT_DEF="$input_dir/${design}_${platform}_preroute.def" \
-    DRT_INPUT_GUIDE="$input_dir/${design}_${platform}.route_guide" \
+    DRT_INPUT_DEF="$input_def" \
+    DRT_INPUT_GUIDE="$input_guide" \
+    DRT_ROUTING_LAYERS="$routing_layers" \
+    DRT_SIGNALIZE_PG="$signalize_pg" \
     DRT_DRC_REPORT="$res/${design}_${platform}_drc.rpt" \
     DRT_MAZE_LOG="$res/${design}_${platform}.maze.log" \
     DRT_OUTPUT_DEF="$res/${design}_${platform}.def" \
@@ -106,6 +139,22 @@ run_drt() {
 if [[ $trial -eq 1 ]]; then
   run_drt trial "$out/trial/hw" trial "$threads"
 fi
+if [[ $commit -eq 1 ]]; then
+  run_drt commit "$out/commit/hw" commit "$threads"
+fi
+for t in $cpu_threads; do
+  run_drt "cpu_t$t" "$out/cpu_t$t/hw" record "$t"
+done
+# DRVs left after routing: the "Number of violations" of the last iteration.
+labels=()
+[[ $commit -eq 1 ]] && labels+=(commit)
+for t in $cpu_threads; do labels+=("cpu_t$t"); done
+for label in "${labels[@]}"; do
+  log="$out/$label/openroad.log"
+  drvs=$(grep -E 'Number of violations = [0-9]+' "$log" | tail -1 \
+           | grep -oE '[0-9]+$' || true)
+  echo "  $label: wall $(cat "$out/$label/wall_s") s, final DRVs ${drvs:-?}"
+done
 if [[ $baseline -eq 1 ]]; then
   run_drt baseline "$out/baseline/hw" record "${baseline_threads:-$threads}"
 fi

@@ -69,7 +69,16 @@ Config loadConfig()
   if (!c.enabled) {
     return c;
   }
-  c.recordOnly = envString("DRT_ASTAR_HW_MODE") == "record";
+  const std::string mode = envString("DRT_ASTAR_HW_MODE");
+  if (!mode.empty() && mode != "trial" && mode != "record"
+      && mode != "commit") {
+    std::fprintf(stderr,
+                 "DRT_ASTAR_HW_MODE=%s: expected trial, record or commit\n",
+                 mode.c_str());
+    std::exit(2);
+  }
+  c.recordOnly = mode == "record";
+  c.commit = mode == "commit";
   c.cmd = envString("DRT_ASTAR_HW_CMD");
   c.clkMhz = envDouble("DRT_ASTAR_HW_CLK_MHZ", 100.0);
   c.netProb = envDouble("DRT_ASTAR_HW_NET_PROB", 1.0);
@@ -542,7 +551,12 @@ bool iterEnabled(int iter)
 
 bool trialEnabled(int iter)
 {
-  return iterEnabled(iter) && !config().recordOnly;
+  return iterEnabled(iter) && !config().recordOnly && !config().commit;
+}
+
+bool commitEnabled(int iter)
+{
+  return iterEnabled(iter) && config().commit;
 }
 
 std::string boxDir(int iter, const odb::Rect& routeBox)

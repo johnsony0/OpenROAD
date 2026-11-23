@@ -98,6 +98,31 @@ uint64_t rectHash(const odb::Rect& r)
   return h;
 }
 
+// nets.csv status of a trialed or committed net.
+std::string netStatus(const std::string& unsupported,
+                      const astar_hw::NetRow& row)
+{
+  if (!unsupported.empty()) {
+    return unsupported;
+  }
+  if (row.searches == 0) {
+    return "no_search";
+  }
+  if (row.pqFullSearches > 0) {
+    return "pq_full";
+  }
+  if (!row.hwRouted) {
+    return "no_route";
+  }
+  if (row.hwSearchesUsed == row.searches) {
+    return "ok";
+  }
+  if (row.hwSearchesUsed > 0) {
+    return "partial";
+  }
+  return "cpu_only";
+}
+
 }  // namespace
 
 std::map<std::string, uint64_t> FlexDRWorker::hwTrialFingerprint()
@@ -350,21 +375,7 @@ void FlexDRWorker::routeNet_hwTrial(drNet* net)
     checkLog << std::flush;
   }
 
-  if (!trial.unsupported.empty()) {
-    row.status = trial.unsupported;
-  } else if (row.searches == 0) {
-    row.status = "no_search";
-  } else if (row.pqFullSearches > 0) {
-    row.status = "pq_full";
-  } else if (!row.hwRouted) {
-    row.status = "no_route";
-  } else if (row.hwSearchesUsed == row.searches) {
-    row.status = "ok";
-  } else if (row.hwSearchesUsed > 0) {
-    row.status = "partial";
-  } else {
-    row.status = "cpu_only";
-  }
+  row.status = netStatus(trial.unsupported, row);
   row.trialMs = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - start)
                     .count();
@@ -429,6 +440,13 @@ bool FlexDRWorker::routeNet_hwSearch(
   gridGraph_.setHwExportPrefix("");
   gridGraph_.setHwMemDir("");
   row.cpuMs = cpuMs;
+  if (trial.commit) {
+    // The committed route's maze searches: the CPU A* still runs on each
+    // (fallback path and the accelerator's inputs), so iters.csv keeps the
+    // same CPU A* totals a CPU-only run reports.
+    astarRuntimeMs_ += cpuMs;
+    astarSearchCount_++;
+  }
   row.cpuCost = row.cpuOk ? gridGraph_.getLastPathCost() : -1;
   row.cpuNodes = gridGraph_.getLastExploredNodes();
 
@@ -534,6 +552,47 @@ bool FlexDRWorker::routeNet_hwSearch(
   return valid || row.cpuOk;
 }
 
+std::unique_ptr<FlexDRWorker::HwTrialState> FlexDRWorker::hwCommitBegin(
+    drNet* net)
+{
+  auto state = std::make_unique<HwTrialState>();
+  state->commit = true;
+  state->start = std::chrono::steady_clock::now();
+  astar_hw::NetRow& row = state->row;
+  row.iter = getDRIter();
+  row.box = getRouteBox();
+  row.net = net->getFrNet()->getName();
+  row.reroute = net->getNumReroutes();
+  state->boxDir = astar_hw::boxDir(row.iter, row.box);
+  state->ggPath = state->boxDir + "/gg.txt";
+  state->netTag
+      = "n" + std::to_string(net->getId()) + "_r" + std::to_string(row.reroute);
+  if (net->getFrNet()->getNondefaultRule() != nullptr) {
+    // routeNet_hwSearch() then commits the CPU path of every search.
+    state->unsupported = "unsupported_ndr";
+  }
+  return state;
+}
+
+void FlexDRWorker::hwCommitRecordNet(drNet* net, HwTrialState& state)
+{
+  astar_hw::NetRow& row = state.row;
+  // One route exists, the committed one: score it as both columns so
+  // astar_hw_score.py's hw - cpu deltas read zero per net; the design-level
+  // comparison is against a separate CPU-only run.
+  row.hw = astar_hw::measureNet(getDesign(), net);
+  for (const auto& marker : gcWorker_->getMarkers()) {
+    row.hw.addMarker(*marker);
+  }
+  row.cpu = row.hw;
+  row.status = netStatus(state.unsupported, row);
+  row.trialMs = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - state.start)
+                    .count();
+  hwTrialMs_ += row.trialMs;
+  astar_hw::recordNet(row);
+}
+
 void FlexDRWorker::hwTrialRecordCpuRoute(drNet* net)
 {
   if (!hwPendingNet_) {
@@ -561,7 +620,8 @@ void FlexDRWorker::hwTrialEndWorker()
   astar_hw::recordWorker(
       getDRIter(), astarRuntimeMs_, astarSearchCount_, hwTrialMs_);
   const int keep = astar_hw::config().keepJobs;
-  if (astar_hw::trialEnabled(getDRIter())
+  if ((astar_hw::trialEnabled(getDRIter())
+       || astar_hw::commitEnabled(getDRIter()))
       && (keep == 0 || (keep == 1 && !hwKeptJobs_))) {
     std::error_code ec;
     std::filesystem::remove_all(astar_hw::boxDir(getDRIter(), getRouteBox()),
