@@ -152,7 +152,7 @@ for t in $cpu_threads; do labels+=("cpu_t$t"); done
 for label in "${labels[@]}"; do
   log="$out/$label/openroad.log"
   drvs=$(grep -E 'Number of violations = [0-9]+' "$log" | tail -1 \
-           | grep -oE '[0-9]+$' || true)
+           | grep -oE '[0-9]+' | tail -1 || true)  # line ends in "= N."
   echo "  $label: wall $(cat "$out/$label/wall_s") s, final DRVs ${drvs:-?}"
 done
 if [[ $baseline -eq 1 ]]; then
