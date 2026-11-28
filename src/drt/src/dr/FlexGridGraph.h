@@ -1253,6 +1253,36 @@ class FlexGridGraph
   frUInt4 ggFixedShapeCost_ = 0;
   // temporary variables
   FlexWavefront wavefront_;
+
+  // ---- Open-list balancing model (env DRT_PQBAL_OUT=<csv>; off = no effect) ----
+  // Models the accelerator's 6 direction open lists under several write policies, from this
+  // search's own push/pop sequence: per policy, each list's occupancy (+1 push, -1 pop of an
+  // entry in it); the best new neighbor is forwarded (never stored) when its f <= the
+  // wavefront's min, as the hardware does. One CSV row per search (pqbalFinish).
+  static constexpr int kPqbalPolicies = 6;  // static, single, reassign, rotate, onfull,
+                                            // load_balance (top.sv LB_PARENT)
+  bool pqbalOn_ = false;
+  std::string pqbalTag_;
+  std::vector<std::pair<FlexWavefrontGrid, int>> pqbalPending_;  // (entry, list k = dir-1)
+  int pqbalExpandable_ = 0;
+  long long pqbalCnt_[kPqbalPolicies][6]{};
+  long long pqbalPeak_[kPqbalPolicies][6]{};
+  long long pqbalTot_ = 0, pqbalTotPeak_ = 0;
+  long long pqbalExp_ = 0, pqbalSrcExp_ = 0, pqbalSixNonSrc_ = 0, pqbalSrcHist_[7]{};
+  long long pqbalSrcValid6_ = 0;  // source expansions with 6 expandable directions
+  long long pqbalFwd_ = 0, pqbalOnfullExtra_ = 0, pqbalRedirects_ = 0;
+  bool pqbalOnfullFail_ = false;
+  void pqbalPush(const FlexWavefrontGrid& g, int k);
+  void pqbalBegin();
+  void pqbalInitPush(FlexWavefrontGrid& g);
+  void pqbalPop(const FlexWavefrontGrid& g);
+  void pqbalCommit(const FlexWavefrontGrid& curr);
+  void pqbalFinish(bool found, long long popped);
+
+ public:
+  void setPqbalTag(const std::string& t) { pqbalTag_ = t; }
+
+ private:
   const std::vector<std::pair<frCoord, frCoord>>* halfViaEncArea_
       = nullptr;  // std::pair<layer1area, layer2area>
   // ndr related

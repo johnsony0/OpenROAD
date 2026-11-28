@@ -14,6 +14,7 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <string>
 #include <vector>
 #include <atomic>
@@ -508,7 +509,11 @@ void FlexGridGraph::expand(FlexWavefrontGrid& currGrid,
         nextWavefrontGrid.setParentId(currGrid.getId());
         printExpansion(nextWavefrontGrid, "Pushing");
       }
-      wavefront_.push(nextWavefrontGrid);
+      if (pqbalOn_) {
+        pqbalPush(nextWavefrontGrid, static_cast<int>(dir) - 1);
+      } else {
+        wavefront_.push(nextWavefrontGrid);
+      }
     }
   } else {
     // add to wavefront
@@ -517,7 +522,11 @@ void FlexGridGraph::expand(FlexWavefrontGrid& currGrid,
       nextWavefrontGrid.setParentId(currGrid.getId());
       printExpansion(nextWavefrontGrid, "Pushing");
     }
-    wavefront_.push(nextWavefrontGrid);
+    if (pqbalOn_) {
+      pqbalPush(nextWavefrontGrid, static_cast<int>(dir) - 1);
+    } else {
+      wavefront_.push(nextWavefrontGrid);
+    }
   }
   if (!runtimeMeasurement_ && drWorker_->getDRIter() >= debugMazeIter) {
     std::cout << "Creating " << nextWavefrontGrid.x() << " "
@@ -561,8 +570,10 @@ void FlexGridGraph::expandWavefront(FlexWavefrontGrid& currGrid,
       currGrid.getPathCost(),
       currGrid.getLastDir());
   }
+  pqbalExpandable_ = 0;
   for (const auto dir : frDirEnumAll) {
     if (isExpandable(currGrid, dir)) {
+      pqbalExpandable_++;
       expand(currGrid,
              dir,
              dstMazeIdx1,
@@ -1790,6 +1801,7 @@ bool FlexGridGraph::search(std::vector<FlexMazeIdx>& connComps,
   }
 
   wavefront_.cleanup();
+  pqbalBegin();
   // init wavefront
   odb::Point currPt;
 
@@ -1858,10 +1870,14 @@ bool FlexGridGraph::search(std::vector<FlexMazeIdx>& connComps,
       currGrid.setId(curr_id_++);
       printExpansion(currGrid, "Pushing");
     }
+    pqbalInitPush(currGrid);
     wavefront_.push(currGrid);
   }
+  long long pqbalPopped = 0;
   while (!wavefront_.empty()) {
     auto currGrid = wavefront_.top();
+    pqbalPopped++;
+    pqbalPop(currGrid);
     if (debug_ && !measureBatchRuntime) {
       printExpansion(currGrid, "Popping");
     }
@@ -1901,6 +1917,7 @@ bool FlexGridGraph::search(std::vector<FlexMazeIdx>& connComps,
     }
     if (isDst(currGrid.x(), currGrid.y(), currGrid.z())) {
       traceBackPath(currGrid, path, connComps, ccMazeIdx1, ccMazeIdx2);
+      pqbalFinish(true, pqbalPopped);
       lastPathCost_ = currGrid.getPathCost();
       lastExploredNodes_ = totalNodesExplored;
       if (!runtimeMeasurement_) {
@@ -1930,7 +1947,11 @@ bool FlexGridGraph::search(std::vector<FlexMazeIdx>& connComps,
     // expand and update wavefront
     expandWavefront(
         currGrid, dstMazeIdx1, dstMazeIdx2, centerPt, route_with_jumpers);
+    if (pqbalOn_) {
+      pqbalCommit(currGrid);
+    }
   }
+  pqbalFinish(false, pqbalPopped);
   lastExploredNodes_ = totalNodesExplored;
   if (!runtimeMeasurement_) {
     dumpSearch(searchId,
@@ -1955,6 +1976,297 @@ bool FlexGridGraph::search(std::vector<FlexMazeIdx>& connComps,
     getRuntimeMs();
   }
   return false;
+}
+
+// ---- Open-list balancing model (see FlexGridGraph.h, DRT_PQBAL_OUT) ----
+namespace {
+std::mutex pqbalMu;
+std::ofstream* pqbalFile = nullptr;
+// one hybrid_pq: SYSTOLIC_QUEUE_SIZE 64 + TREE_COUNT 16 x BRAM_TREE_QUEUE_SIZE 8191
+constexpr long long kPqbalCap = 64 + 16LL * 8191;
+const char* pqbalPath()
+{
+  static const char* p = std::getenv("DRT_PQBAL_OUT");
+  return (p != nullptr && p[0] != '\0') ? p : nullptr;
+}
+// top.sv source_openlist(): (i ^ j ^ k) & 7, 6 -> 0 and 7 -> 1
+int pqbalSrcList(int i, int j, int k)
+{
+  unsigned h = static_cast<unsigned>(i ^ j ^ k) & 7u;
+  if ((h & 6u) == 6u) {
+    h &= 1u;
+  }
+  return static_cast<int>(h);
+}
+}  // namespace
+
+void FlexGridGraph::pqbalBegin()
+{
+  pqbalOn_ = pqbalPath() != nullptr;
+  if (!pqbalOn_) {
+    return;
+  }
+  pqbalPending_.clear();
+  for (int p = 0; p < kPqbalPolicies; p++) {
+    for (int l = 0; l < 6; l++) {
+      pqbalCnt_[p][l] = 0;
+      pqbalPeak_[p][l] = 0;
+    }
+  }
+  pqbalTot_ = pqbalTotPeak_ = 0;
+  pqbalExp_ = pqbalSrcExp_ = pqbalSixNonSrc_ = pqbalSrcValid6_ = 0;
+  for (auto& h : pqbalSrcHist_) {
+    h = 0;
+  }
+  pqbalFwd_ = pqbalOnfullExtra_ = pqbalRedirects_ = 0;
+  pqbalOnfullFail_ = false;
+}
+
+void FlexGridGraph::pqbalInitPush(FlexWavefrontGrid& g)
+{
+  if (!pqbalOn_) {
+    return;
+  }
+  const int l = pqbalSrcList(g.x(), g.y(), g.z());
+  for (int p = 0; p < kPqbalPolicies; p++) {
+    g.setPqList(p, l);
+    pqbalPeak_[p][l] = std::max(pqbalPeak_[p][l], ++pqbalCnt_[p][l]);
+  }
+  pqbalTotPeak_ = std::max(pqbalTotPeak_, ++pqbalTot_);
+}
+
+void FlexGridGraph::pqbalPush(const FlexWavefrontGrid& g, int k)
+{
+  pqbalPending_.emplace_back(g, k);
+}
+
+void FlexGridGraph::pqbalPop(const FlexWavefrontGrid& g)
+{
+  if (!pqbalOn_) {
+    return;
+  }
+  for (int p = 0; p < kPqbalPolicies; p++) {
+    const int l = g.getPqList(p);
+    if (l != 255) {
+      pqbalCnt_[p][l]--;
+    }
+  }
+  if (g.getPqList(0) != 255) {
+    pqbalTot_--;
+  }
+}
+
+void FlexGridGraph::pqbalCommit(const FlexWavefrontGrid& curr)
+{
+  const bool src = curr.getLastDir() == frDirEnum::UNKNOWN;
+  const int nv = pqbalExpandable_;
+  pqbalExp_++;
+  if (src) {
+    pqbalSrcExp_++;
+    pqbalSrcHist_[std::min(nv, 6)]++;
+    pqbalSrcValid6_ += (nv == 6);
+  } else if (nv == 6) {
+    pqbalSixNonSrc_++;
+  }
+  const int n = static_cast<int>(pqbalPending_.size());
+  if (n == 0) {
+    return;
+  }
+  // forward: the best new neighbor when its f <= the open lists' min (hardware fwd_le_min)
+  int fwd = 0;
+  for (int i = 1; i < n; i++) {
+    if (pqbalPending_[i].first.getCost() < pqbalPending_[fwd].first.getCost()) {
+      fwd = i;
+    }
+  }
+  if (!wavefront_.empty()
+      && pqbalPending_[fwd].first.getCost() > wavefront_.top().getCost()) {
+    fwd = -1;
+  }
+  int lists[kPqbalPolicies][6];
+  // 0 static: list = direction
+  for (int i = 0; i < n; i++) {
+    lists[0][i] = pqbalPending_[i].second;
+  }
+  // 3 rotate: list = (direction + expansion count) mod 6
+  for (int i = 0; i < n; i++) {
+    lists[3][i] = (pqbalPending_[i].second + static_cast<int>(pqbalExp_ % 6)) % 6;
+  }
+  // 5 load_balance (top.sv LB_PARENT, the default): rotate so the parent's direction (never written) lands
+  // on the list holding the queue's minimum (the list read next); sources: the counter rotation
+  {
+    int r = static_cast<int>(pqbalExp_ % 6);
+    const int d = static_cast<int>(curr.getLastDir());
+    if (d >= 1 && d <= 6 && !wavefront_.empty()) {
+      const int m = wavefront_.top().getPqList(5);
+      if (m != 255) {
+        r = (m - (6 - d) + 12) % 6;
+      }
+    }
+    for (int i = 0; i < n; i++) {
+      lists[5][i] = (pqbalPending_[i].second + r) % 6;
+    }
+  }
+  // 1 single: the stored neighbor whose list is fullest moves to the emptiest unwritten list
+  {
+    unsigned used = 0;
+    int src_i = -1;
+    for (int i = 0; i < n; i++) {
+      lists[1][i] = pqbalPending_[i].second;
+      if (i == fwd) {
+        continue;
+      }
+      used |= 1u << lists[1][i];
+      if (src_i < 0 || pqbalCnt_[1][lists[1][i]] > pqbalCnt_[1][lists[1][src_i]]) {
+        src_i = i;
+      }
+    }
+    int dst = -1;
+    for (int l = 0; l < 6; l++) {
+      if (!(used & (1u << l)) && (dst < 0 || pqbalCnt_[1][l] < pqbalCnt_[1][dst])) {
+        dst = l;
+      }
+    }
+    if (src_i >= 0 && dst >= 0
+        && pqbalCnt_[1][lists[1][src_i]] > pqbalCnt_[1][dst] + 1) {
+      lists[1][src_i] = dst;
+      pqbalRedirects_++;
+    }
+  }
+  // 2 reassign: the stored neighbors go to the least-full lists, one each
+  {
+    int order[6] = {0, 1, 2, 3, 4, 5};
+    std::stable_sort(order, order + 6, [this](int a, int b) {
+      return pqbalCnt_[2][a] < pqbalCnt_[2][b];
+    });
+    int m = 0;
+    for (int i = 0; i < n; i++) {
+      lists[2][i] = (i == fwd) ? pqbalPending_[i].second : order[m++];
+    }
+  }
+  // 4 onfull: direction's list unless it is full; then the least-full non-full list free this
+  // cycle, else later cycles (one write per list per cycle); no non-full list at all = fail
+  {
+    unsigned used = 0;
+    std::vector<int> left;
+    for (int i = 0; i < n; i++) {
+      const int k = pqbalPending_[i].second;
+      lists[4][i] = k;
+      if (i == fwd) {
+        continue;
+      }
+      if (pqbalCnt_[4][k] < kPqbalCap) {
+        used |= 1u << k;
+      } else {
+        left.push_back(i);
+      }
+    }
+    long long cnt[6];
+    for (int l = 0; l < 6; l++) {
+      cnt[l] = pqbalCnt_[4][l] + ((used >> l) & 1u);
+    }
+    int rounds = 0;
+    while (!left.empty()) {
+      std::vector<int> next;
+      for (int i : left) {
+        int dst = -1;
+        for (int l = 0; l < 6; l++) {
+          if (!(used & (1u << l)) && cnt[l] < kPqbalCap
+              && (dst < 0 || cnt[l] < cnt[dst])) {
+            dst = l;
+          }
+        }
+        if (dst < 0) {
+          next.push_back(i);
+        } else {
+          used |= 1u << dst;
+          cnt[dst]++;
+          lists[4][i] = dst;
+        }
+      }
+      if (next.size() == left.size() && used == 0) {
+        pqbalOnfullFail_ = true;  // every list full
+        for (int i : next) {
+          lists[4][i] = 255;
+        }
+        break;
+      }
+      if (!next.empty()) {
+        rounds++;
+        used = 0;
+      }
+      left.swap(next);
+    }
+    pqbalOnfullExtra_ += rounds;
+  }
+  for (int i = 0; i < n; i++) {
+    FlexWavefrontGrid& g = pqbalPending_[i].first;
+    if (i == fwd) {
+      pqbalFwd_++;
+    } else {
+      for (int p = 0; p < kPqbalPolicies; p++) {
+        const int l = lists[p][i];
+        g.setPqList(p, l);
+        if (l != 255) {
+          pqbalPeak_[p][l] = std::max(pqbalPeak_[p][l], ++pqbalCnt_[p][l]);
+        }
+      }
+      pqbalTotPeak_ = std::max(pqbalTotPeak_, ++pqbalTot_);
+    }
+    wavefront_.push(g);
+  }
+  pqbalPending_.clear();
+}
+
+void FlexGridGraph::pqbalFinish(bool found, long long popped)
+{
+  if (!pqbalOn_) {
+    return;
+  }
+  frMIdx xDim, yDim, zDim;
+  getDim(xDim, yDim, zDim);
+  const odb::Rect& rb = drWorker_->getRouteBox();
+  std::string row = fmt::format("{},{},{},{},{},{},{},{},{},{},{},{},{},{},",
+                                pqbalTag_,
+                                drWorker_->getDRIter(),
+                                rb.xMin(),
+                                rb.yMin(),
+                                xDim,
+                                yDim,
+                                zDim,
+                                found ? 1 : 0,
+                                popped,
+                                pqbalExp_,
+                                pqbalFwd_,
+                                pqbalSrcExp_,
+                                pqbalSrcValid6_,
+                                pqbalSixNonSrc_);
+  for (int v = 0; v <= 6; v++) {
+    row += fmt::format("{}{}", pqbalSrcHist_[v], v < 6 ? "|" : ",");
+  }
+  for (int p = 0; p < kPqbalPolicies; p++) {
+    row += fmt::format(
+        "{},", *std::max_element(pqbalPeak_[p], pqbalPeak_[p] + 6));
+  }
+  row += fmt::format("{},", pqbalTotPeak_);
+  for (int l = 0; l < 6; l++) {
+    row += fmt::format("{}{}", pqbalPeak_[0][l], l < 5 ? "|" : ",");
+  }
+  row += fmt::format("{},{},{}\n",
+                     pqbalOnfullExtra_,
+                     pqbalOnfullFail_ ? 1 : 0,
+                     pqbalRedirects_);
+  std::lock_guard<std::mutex> lock(pqbalMu);
+  if (pqbalFile == nullptr) {
+    pqbalFile = new std::ofstream(pqbalPath());
+    *pqbalFile << "net,iter,xlo,ylo,dx,dy,dz,found,popped,expanded,forwarded,"
+                  "src_exp,src_exp_6valid,nonsrc_exp_6valid,src_valid_hist,"
+                  "peak_static,peak_single,peak_reassign,peak_rotate,"
+                  "peak_onfull,peak_load_balance,peak_total,static_list_peaks,onfull_extra_cycles,"
+                  "onfull_fail,single_redirects\n";
+  }
+  *pqbalFile << row;
+  pqbalFile->flush();
 }
 
 }  // namespace drt

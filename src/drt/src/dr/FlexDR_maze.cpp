@@ -3325,6 +3325,7 @@ bool FlexDRWorker::routeNet(drNet* net, std::vector<FlexMazeIdx>& paths)
                   centerPt);
 
   std::vector<FlexMazeIdx> path;  // astar must return with >= 1 idx
+  gridGraph_.setPqbalTag(net->getFrNet()->getName());
   bool isFirstConn = true;
   bool searchSuccess = true;
   double astarRuntimeMs = 0.0;

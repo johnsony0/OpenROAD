@@ -4,6 +4,7 @@
 #pragma once
 
 #include <bitset>
+#include <cstdint>
 #include <memory>
 #include <queue>
 
@@ -129,6 +130,10 @@ class FlexWavefrontGrid
   const frBox3D* getSrcTaperBox() const { return srcTaperBox_; }
   void setId(const frUInt4 in) { id_ = in; }
   void setParentId(const frUInt4 in) { parent_id_ = in; }
+  // Open-list balancing model (FlexGridGraph pqbal*): the hardware open list this entry sits
+  // in under each modelled policy, 255 = forwarded (never entered a list).
+  uint8_t getPqList(int p) const { return pqList_[p]; }
+  void setPqList(int p, uint8_t l) { pqList_[p] = l; }
 
  private:
   frMIdx xIdx_, yIdx_, zIdx_;
@@ -143,6 +148,7 @@ class FlexWavefrontGrid
   const frBox3D* srcTaperBox_ = nullptr;
   frUInt4 id_{0};
   frUInt4 parent_id_{0};
+  uint8_t pqList_[6]{255, 255, 255, 255, 255, 255};
 };
 
 class myPriorityQueue : public std::priority_queue<FlexWavefrontGrid>
