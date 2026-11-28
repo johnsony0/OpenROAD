@@ -32,13 +32,38 @@ constexpr int kGuideBit = 21;
 constexpr int kSrcBit = 22;
 constexpr int kDstBit = 23;
 constexpr int kNodeBits = 24;
-// pack_gg_nodes.py: three node words per memory word, slot 0 in the low bits.
+// Node memories are written already in the URAM word layout the hardware loads
+// (a-star-accelerator tests/pack_gg_nodes.py, top's ld_* port): per bank row,
+// P nodes per 72-bit word, slot 0 in the low bits, word address
+// row * ceil(bankX / P) + x / P. Main node memory: three 24-bit nodes per word.
 constexpr int kNodesPerWord = 3;
 // gg_to_mem.py SECONDARY_NODE_FIELDS: the node-word bit behind each bit of
 // the secondary word, LSB first (src, guide, the seven non-NDR costs from
 // fixedShapeCostPlanarVert down to routeShapeCostPlanar, override).
 constexpr int kSecondarySource[] = {22, 21, 20, 19, 18, 17, 16, 15, 14, 7};
 constexpr int kSecondaryBits = 12;
+// Secondary node memory: six 12-bit nodes per word.
+constexpr int kSecondaryPerWord = 6;
+
+// Appends bank (rows x bankX node values of nodeBits each) packed perWord per
+// line, slot 0 in the low bits; a short last word in a row is zero-padded.
+void appendPacked(std::string& text,
+                  const std::vector<uint32_t>& bank,
+                  size_t rows,
+                  int bankX,
+                  int nodeBits,
+                  int perWord)
+{
+  for (size_t r = 0; r < rows; ++r) {
+    for (int offset = 0; offset < bankX; offset += perWord) {
+      for (int slot = perWord - 1; slot >= 0; --slot) {
+        const int i = offset + slot;
+        astar_hw::appendHex(text, i < bankX ? bank[r * bankX + i] : 0, nodeBits);
+      }
+      text += '\n';
+    }
+  }
+}
 
 bool writeFile(const std::string& path, const std::string& text)
 {
@@ -173,42 +198,38 @@ std::string FlexGridGraph::writeHwMem(const std::string& dir,
   const char* bankNames[2] = {"even", "odd"};
   const size_t rows = static_cast<size_t>(yDim) * zDim;
   const int packedPerRow = (bankX + kNodesPerWord - 1) / kNodesPerWord;
+  const int secPackedPerRow
+      = (bankX + kSecondaryPerWord - 1) / kSecondaryPerWord;
   for (int b = 0; b < 2; ++b) {
     const std::vector<uint32_t>& bank = banks[b];
-    std::string text
-        = memHeader(std::string("gg_nodes_") + bankNames[b] + ".mem.p3",
-                    rows * packedPerRow,
-                    kNodeBits * kNodesPerWord,
-                    "3 nodes per word, slot 0 in the low bits");
+    const std::string mainName
+        = std::string("gg_nodes_") + bankNames[b] + ".mem";
+    std::string text = memHeader(mainName,
+                                 rows * packedPerRow,
+                                 kNodeBits * kNodesPerWord,
+                                 "3 nodes per word, slot 0 in the low bits");
     text.reserve(text.size() + rows * packedPerRow * 19);
-    for (size_t r = 0; r < rows; ++r) {
-      for (int offset = 0; offset < bankX; offset += kNodesPerWord) {
-        for (int slot = kNodesPerWord - 1; slot >= 0; --slot) {
-          const int i = offset + slot;
-          astar_hw::appendHex(
-              text, i < bankX ? bank[r * bankX + i] : 0, kNodeBits);
-        }
-        text += '\n';
-      }
-    }
-    ok &= writeFile(prefix + "gg_nodes_" + bankNames[b] + ".mem.p3", text);
+    appendPacked(text, bank, rows, bankX, kNodeBits, kNodesPerWord);
+    ok &= writeFile(prefix + mainName, text);
 
-    text = memHeader(std::string("gg_nodes_secondary_") + bankNames[b] + ".mem",
-                     bankDepth,
-                     kSecondaryBits,
-                     "secondary node fields");
-    text.reserve(text.size() + bankDepth * 4);
-    for (const uint32_t w : bank) {
+    std::vector<uint32_t> secondary(bank.size());
+    for (size_t i = 0; i < bank.size(); ++i) {
       uint32_t s = 0;
       for (int bit = 0; bit < static_cast<int>(std::size(kSecondarySource));
            ++bit) {
-        s |= ((w >> kSecondarySource[bit]) & 1u) << bit;
+        s |= ((bank[i] >> kSecondarySource[bit]) & 1u) << bit;
       }
-      astar_hw::appendHex(text, s, kSecondaryBits);
-      text += '\n';
+      secondary[i] = s;
     }
-    ok &= writeFile(prefix + "gg_nodes_secondary_" + bankNames[b] + ".mem",
-                    text);
+    const std::string secName
+        = std::string("gg_nodes_secondary_") + bankNames[b] + ".mem";
+    text = memHeader(secName,
+                     rows * secPackedPerRow,
+                     kSecondaryBits * kSecondaryPerWord,
+                     "6 secondary nodes per word, slot 0 in the low bits");
+    text.reserve(text.size() + rows * secPackedPerRow * 19);
+    appendPacked(text, secondary, rows, bankX, kSecondaryBits, kSecondaryPerWord);
+    ok &= writeFile(prefix + secName, text);
   }
 
   // --- coordinates: one signed width over all three axes, two per word,
