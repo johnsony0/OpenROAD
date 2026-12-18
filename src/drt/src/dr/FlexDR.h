@@ -598,6 +598,10 @@ class FlexDRWorker
     std::chrono::steady_clock::time_point start;
   };
   HwTrialState* hwTrial_{nullptr};
+  // DRT_ASTAR_HW_SESSION: this worker's accelerator simulation, started at
+  // its first committed search and stopped in hwTrialEndWorker()
+  std::unique_ptr<astar_hw::Session> hwSession_;
+  std::string hwSessionError_;
   std::unique_ptr<astar_hw::NetRow> hwPendingNet_;
   double hwTrialMs_{0.0};
   bool hwKeptJobs_{false};
@@ -1002,6 +1006,22 @@ class FlexDRWorker
   // the trial and after its restore to find state the restore misses.
   std::map<std::string, uint64_t> hwTrialFingerprint();
   void hwTrialEndWorker();
+  // DRT_HW_DELTA_STATS=<csv>: before every search, log how many accelerator
+  // node words (hwNodeWord) changed since this worker's previous search, the
+  // source-list size and the pins / access points left (FlexDR_hwtrial.cpp).
+  // Measurement only; routing is unchanged.
+  void hwDeltaStats(drNet* net,
+                    int searchIdx,
+                    const std::vector<FlexMazeIdx>& connComps,
+                    const frOrderedIdSet<drPin*>& unConnPins);
+  std::vector<uint32_t> hwDeltaPrev_;
+  std::vector<uint32_t> hwDeltaCurr_;
+  int hwDeltaNetRoute_{-1};
+  // DRT_HW_CLEAR_STATS=<csv>: after every search, log the closed-bit writes
+  // (the accelerator's clear FIFO entries), unique closed nodes, their bounding
+  // box, per-layer boxes and dirty tiles (FlexDR_hwtrial.cpp). Measurement only.
+  void hwClearStats(drNet* net, int searchIdx, bool found);
+  std::vector<std::pair<FlexMazeIdx, bool>> hwClearLog_;
   void routeNet_prep(
       drNet* net,
       frOrderedIdSet<drPin*>& unConnPins,

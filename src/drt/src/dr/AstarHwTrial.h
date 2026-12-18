@@ -5,7 +5,9 @@
 
 #include <cstdint>
 #include <limits>
+#include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "dr/FlexMazeTypes.h"
@@ -44,6 +46,16 @@ class frMarker;
 //                                   --forbidden F)
 //                           and expected to write D/hw_result.txt
 //                           (a-star-accelerator/tests/hw_job.py)
+//   DRT_ASTAR_HW_SESSION    commit mode: instead of DRT_ASTAR_HW_CMD per
+//                           search, one simulation per worker box (Session),
+//                           started as
+//                             <cmd> --dir S --mem M --cmd C --resp R
+//                           (a-star-accelerator/tests/hw_session.py)
+//   DRT_ASTAR_HW_MAX_CYCLES session search budget (default 20,000,000)
+//   DRT_ASTAR_HW_SESSION_MODE  a (default): every search's sources sent and
+//                           the node-memory src/dst bits used; b: net_ctrl's
+//                           net-source / net-destination bits and source
+//                           list hold them for the net (see Session)
 //   DRT_ASTAR_HW_CONVERT    how a job gets its accelerator inputs:
 //                           "cpp" (default) FlexGridGraph::writeHwMem() writes
 //                           the $readmemh images, params.sv, search_cfg.txt
@@ -91,6 +103,11 @@ struct Config
   std::string runId;
   bool writeMem = true;     // cpp images, job runs --prebuilt
   bool writeDumps = false;  // gg.txt / search.bin / search.txt
+  // DRT_ASTAR_HW_SESSION: command that starts one session simulation
+  // (a-star-accelerator tests/hw_session.py); empty: one job per search
+  std::string sessionCmd;
+  int64_t sessionMaxCycles = 20000000;  // DRT_ASTAR_HW_MAX_CYCLES
+  bool sessionModeB = false;            // DRT_ASTAR_HW_SESSION_MODE=b
 };
 
 const Config& config();
@@ -126,6 +143,54 @@ struct HwResult
   double jobS = 0;
   // Every node of the path, destination first, as maze indices.
   std::vector<FlexMazeIdx> path;
+};
+
+// One accelerator simulation kept running for a worker box (commit mode with
+// DRT_ASTAR_HW_SESSION): the session command starts net_tb around the
+// accelerator's top (net_ctrl + search) from the first search's images, and
+// each search is sent through two named pipes as net_ctrl's host commands:
+// the node-memory words that changed since the box's previous search, the
+// sources, the settings and GO. The reply is the path and counters.
+//
+// Mode B (config().sessionModeB): the node-memory words go without their
+// src/dst bits. Destinations are set and cleared as net-destination bits.
+// The accelerator makes each path's new nodes net sources itself, so only the
+// router's sources it does not hold yet are sent (first pin, reached pins,
+// paths the CPU found); a new net route first clears the net sources.
+class Session
+{
+ public:
+  Session() = default;
+  Session(const Session&) = delete;
+  Session& operator=(const Session&) = delete;
+  ~Session();  // QUIT, then wait for the simulator
+  // Starts the simulator in sessionDir with memDir(jobDir) as the node memory
+  // contents; an empty string on success, else why it failed.
+  std::string start(const std::string& sessionDir, const std::string& jobDir);
+  // Runs the search writeHwMem() wrote to memDir(jobDir); net names the net
+  // route (mode B: a new one ends the previous net first).
+  HwResult run(const std::string& jobDir, const std::string& net);
+  // Mode B: the router did not take the last path, which the accelerator has
+  // already made net sources: end the net, so the next search resends them.
+  void dropNet();
+  bool ok() const { return cmd_ != nullptr && resp_ != nullptr; }
+  int64_t loadWords() const { return loadWords_; }
+
+ private:
+  void stop();
+  int pid_ = -1;
+  FILE* cmd_ = nullptr;
+  FILE* resp_ = nullptr;
+  std::string dir_;
+  // the image the simulation holds: main even/odd, secondary even/odd words
+  std::vector<std::string> words_[4];
+  int64_t loadWords_ = 0;
+  // mode B: the net route, the net sources the accelerator holds, and the
+  // destinations it has set
+  std::string net_;
+  std::set<std::tuple<int, int, int>> netSrcs_;
+  std::set<std::tuple<int, int, int>> netDsts_;
+  bool netEnd_ = false;   // send NETEND before the next search
 };
 
 // Runs one job synchronously and parses <jobDir>/hw_result.txt. With

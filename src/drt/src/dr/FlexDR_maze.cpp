@@ -3328,11 +3328,22 @@ bool FlexDRWorker::routeNet(drNet* net, std::vector<FlexMazeIdx>& paths)
   bool isFirstConn = true;
   bool searchSuccess = true;
   double astarRuntimeMs = 0.0;
+  static const bool deltaStats = std::getenv("DRT_HW_DELTA_STATS") != nullptr;
+  int searchIdx = 0;
   while (!unConnPins.empty()) {
     mazePinInit();
     auto nextPin = routeNet_getNextDst(
         ccMazeIdx1, ccMazeIdx2, mazeIdx2unConnPins, pinTaperBoxes);
     path.clear();
+    if (deltaStats) {
+      hwDeltaStats(net, searchIdx, connComps, unConnPins);
+    }
+    static const bool clearStats = std::getenv("DRT_HW_CLEAR_STATS") != nullptr;
+    if (clearStats) {
+      hwClearLog_.clear();
+      gridGraph_.closedLog_ = &hwClearLog_;
+    }
+    ++searchIdx;
     // Hardware trial searches are not part of the CPU route's A* totals.
     const bool found = hwTrial_ != nullptr
                            ? routeNet_hwSearch(connComps,
@@ -3352,6 +3363,10 @@ bool FlexDRWorker::routeNet(drNet* net, std::vector<FlexMazeIdx>& paths)
                                                mazeIdx2TaperBox,
                                                route_with_jumpers,
                                                astarRuntimeMs);
+    if (clearStats) {
+      gridGraph_.closedLog_ = nullptr;
+      hwClearStats(net, searchIdx - 1, found);
+    }
     if (found) {
       if (hwTrial_ == nullptr) {
         astarRuntimeMs_ += astarRuntimeMs;

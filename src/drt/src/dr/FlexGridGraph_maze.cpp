@@ -502,6 +502,10 @@ void FlexGridGraph::expand(FlexWavefrontGrid& currGrid,
   if (tailDir != frDirEnum::UNKNOWN) { //parent_dir <= 5 or dout.in_closed_list
     if (getPrevAstarNodeDir(tailIdx) == frDirEnum::UNKNOWN //grandparent_dir > 5
         || getPrevAstarNodeDir(tailIdx) == tailDir) { //dout.dir == parent_dir
+      if (closedLog_ != nullptr) {
+        closedLog_->emplace_back(
+            tailIdx, getPrevAstarNodeDir(tailIdx) == frDirEnum::UNKNOWN);
+      }
       setPrevAstarNodeDir(tailIdx.x(), tailIdx.y(), tailIdx.z(), tailDir); //write the parent direction
       if (debug_ && !runtimeMeasurement_) {
         nextWavefrontGrid.setId(curr_id_++);

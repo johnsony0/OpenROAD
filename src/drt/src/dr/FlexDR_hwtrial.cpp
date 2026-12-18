@@ -467,6 +467,17 @@ bool FlexDRWorker::routeNet_hwSearch(
     row.hw.status = trial.unsupported;
   } else if (writeMem && !gridGraph_.getLastHwMemError().empty()) {
     row.hw.status = "mem_" + gridGraph_.getLastHwMemError();
+  } else if (!cfg.sessionCmd.empty() && trial.commit && writeMem) {
+    if (!hwSession_) {
+      hwSession_ = std::make_unique<astar_hw::Session>();
+      hwSessionError_ = hwSession_->start(trial.boxDir + "/session", jobDir);
+    }
+    if (hwSession_->ok()) {
+      row.hw = hwSession_->run(jobDir, trial.netTag);
+    } else {
+      row.hw.status = "session_" + hwSessionError_;
+    }
+    row.hw.convertS = gridGraph_.getLastHwMemSeconds();
   } else {
     row.hw = astar_hw::runJob(
         jobDir, trial.ggPath, prefix + ".bin", prefix + ".txt");
@@ -506,6 +517,9 @@ bool FlexDRWorker::routeNet_hwSearch(
     }
   }
   row.hwUsed = valid;
+  if (!valid && hwSession_ && astar_hw::config().sessionModeB) {
+    hwSession_->dropNet();
+  }
 
   if (valid) {
     row.pathMatch = row.cpuOk && expandPath(cpuPath) == nodes;
@@ -614,6 +628,7 @@ void FlexDRWorker::hwTrialRecordCpuRoute(drNet* net)
 
 void FlexDRWorker::hwTrialEndWorker()
 {
+  hwSession_.reset();
   if (!astar_hw::iterEnabled(getDRIter())) {
     return;
   }
@@ -627,6 +642,168 @@ void FlexDRWorker::hwTrialEndWorker()
     std::filesystem::remove_all(astar_hw::boxDir(getDRIter(), getRouteBox()),
                                 ec);
   }
+}
+
+}  // namespace drt
+
+namespace drt {
+
+void FlexDRWorker::hwDeltaStats(drNet* net,
+                                int searchIdx,
+                                const std::vector<FlexMazeIdx>& connComps,
+                                const frOrderedIdSet<drPin*>& unConnPins)
+{
+  static std::mutex mu;
+  static std::ofstream out;
+  if (searchIdx == 0) {
+    ++hwDeltaNetRoute_;
+  }
+  gridGraph_.hwNodeImage(hwDeltaCurr_);
+  // Changed words since this worker's previous search, by bit class of the
+  // 24-bit word: 0-13 edges / blockage / grid+AP cost / override, 14-20
+  // cost-nonzero flags (route shape, marker, fixed shape), 21 guide, 22-23
+  // src / dst. The worker's first search has nothing to diff against (-1).
+  long changed = -1, chSrcDst = -1, chOnlySrcDst = -1, chGuide = -1,
+       chCost = -1, chOther = -1, chSrc = -1, chDst = -1;
+  if (hwDeltaPrev_.size() == hwDeltaCurr_.size()) {
+    changed = chSrcDst = chOnlySrcDst = chGuide = chCost = chOther = chSrc
+        = chDst = 0;
+    for (size_t i = 0; i < hwDeltaCurr_.size(); ++i) {
+      const uint32_t d = hwDeltaCurr_[i] ^ hwDeltaPrev_[i];
+      if (d == 0) {
+        continue;
+      }
+      ++changed;
+      chSrc += (d >> 22) & 1;
+      chDst += (d >> 23) & 1;
+      chSrcDst += (d & 0xC00000u) != 0;
+      chOnlySrcDst += (d & ~0xC00000u) == 0;
+      chGuide += (d >> 21) & 1;
+      chCost += (d & 0x1FC000u) != 0;
+      chOther += (d & 0x3FFFu) != 0;
+    }
+  }
+  std::swap(hwDeltaPrev_, hwDeltaCurr_);
+  size_t aps = 0, maxAps = 0;
+  for (drPin* pin : unConnPins) {
+    const size_t n = pin->getAccessPatterns().size();
+    aps += n;
+    maxAps = std::max(maxAps, n);
+  }
+  std::string pinAps;
+  if (searchIdx == 0) {  // every pin of the net, the source pin included
+    for (auto& pin : net->getPins()) {
+      if (!pinAps.empty()) {
+        pinAps += ";";
+      }
+      pinAps += std::to_string(pin->getAccessPatterns().size());
+    }
+  }
+  std::vector<FlexMazeIdx> uniq(connComps);
+  std::sort(uniq.begin(), uniq.end());
+  const size_t srcUnique
+      = std::unique(uniq.begin(), uniq.end()) - uniq.begin();
+  const odb::Rect& rb = getRouteBox();
+  std::lock_guard<std::mutex> lock(mu);
+  if (!out.is_open()) {
+    out.open(std::getenv("DRT_HW_DELTA_STATS"));
+    out << "iter,box_xmin,box_ymin,nodes,net,net_route,search_idx,"
+           "unconn_pins,unconn_aps,max_aps,src_list,changed,ch_src,ch_dst,"
+           "ch_srcdst,ch_only_srcdst,ch_guide,ch_cost,ch_other,guide_rects,src_unique,pin_aps\n";
+  }
+  out << getDRIter() << "," << rb.xMin() << "," << rb.yMin() << ","
+      << hwDeltaPrev_.size() << "," << net->getFrNet()->getName() << ","
+      << hwDeltaNetRoute_ << "," << searchIdx << "," << unConnPins.size()
+      << "," << aps << "," << maxAps << "," << connComps.size() << ","
+      << changed << "," << chSrc << "," << chDst << "," << chSrcDst << ","
+      << chOnlySrcDst << "," << chGuide << "," << chCost << "," << chOther
+      << "," << (searchIdx == 0 ? static_cast<long>(net->getOrigGuides().size()) : -1L)
+      << "," << srcUnique << "," << pinAps << "\n";
+}
+
+
+// One row per search: what the accelerator's closed/backtrace clear would have
+// to undo. writes = closed-bit writes (the clear FIFO's entries, re-writes of
+// an already closed node included), uniq = distinct closed nodes. The other
+// columns are the sweep cost (nodes) of each fallback for a FIFO overflow:
+// one bounding box, one box per layer, one x-span per (layer, row), and dirty
+// tiles of T x T nodes per layer (clipped at the grid edge).
+void FlexDRWorker::hwClearStats(drNet* net, int searchIdx, bool found)
+{
+  static std::mutex mu;
+  static std::ofstream out;
+  static const int tiles[] = {8, 16, 32, 64};
+  frMIdx xDim, yDim, zDim;
+  gridGraph_.getDim(xDim, yDim, zDim);
+  long uniq = 0;
+  int x0 = xDim, y0 = yDim, z0 = zDim, x1 = -1, y1 = -1, z1 = -1;
+  std::vector<int> lx0(zDim, xDim), ly0(zDim, yDim), lx1(zDim, -1), ly1(zDim, -1);
+  std::map<std::pair<int, int>, std::pair<int, int>> rows;  // (z, y) -> x span
+  std::vector<std::vector<uint64_t>> tileKeys(std::size(tiles));
+  for (const auto& [mi, first] : hwClearLog_) {
+    uniq += first;
+    const int x = mi.x(), y = mi.y(), z = mi.z();
+    x0 = std::min(x0, x); y0 = std::min(y0, y); z0 = std::min(z0, z);
+    x1 = std::max(x1, x); y1 = std::max(y1, y); z1 = std::max(z1, z);
+    lx0[z] = std::min(lx0[z], x); ly0[z] = std::min(ly0[z], y);
+    lx1[z] = std::max(lx1[z], x); ly1[z] = std::max(ly1[z], y);
+    auto [it, ins] = rows.try_emplace({z, y}, x, x);
+    if (!ins) {
+      it->second.first = std::min(it->second.first, x);
+      it->second.second = std::max(it->second.second, x);
+    }
+    for (size_t t = 0; t < std::size(tiles); ++t) {
+      tileKeys[t].push_back((uint64_t(z) << 42) | (uint64_t(y / tiles[t]) << 21)
+                            | uint64_t(x / tiles[t]));
+    }
+  }
+  const long n = hwClearLog_.size();
+  long box = 0, layerBox = 0, rowSpan = 0;
+  if (n > 0) {
+    box = long(x1 - x0 + 1) * (y1 - y0 + 1) * (z1 - z0 + 1);
+    for (int z = 0; z < zDim; ++z) {
+      if (lx1[z] >= 0) {
+        layerBox += long(lx1[z] - lx0[z] + 1) * (ly1[z] - ly0[z] + 1);
+      }
+    }
+    for (const auto& [k, sp] : rows) {
+      rowSpan += sp.second - sp.first + 1;
+    }
+  }
+  long tileCnt[std::size(tiles)], tileCost[std::size(tiles)];
+  for (size_t t = 0; t < std::size(tiles); ++t) {
+    auto& v = tileKeys[t];
+    std::sort(v.begin(), v.end());
+    v.erase(std::unique(v.begin(), v.end()), v.end());
+    tileCnt[t] = v.size();
+    tileCost[t] = 0;
+    const int T = tiles[t];
+    for (uint64_t k : v) {
+      const long tx = k & ((1u << 21) - 1), ty = (k >> 21) & ((1u << 21) - 1);
+      tileCost[t] += std::min<long>(T, xDim - tx * T) * std::min<long>(T, yDim - ty * T);
+    }
+  }
+  const odb::Rect& rb = getRouteBox();
+  std::lock_guard<std::mutex> lock(mu);
+  if (!out.is_open()) {
+    out.open(std::getenv("DRT_HW_CLEAR_STATS"));
+    out << "iter,box_xmin,box_ymin,dim_x,dim_y,dim_z,net,search_idx,found,writes,uniq,"
+           "bb_x,bb_y,bb_z,box,layer_box,row_span,rows";
+    for (int T : tiles) {
+      out << ",tiles" << T << ",tile" << T;
+    }
+    out << "\n";
+  }
+  out << getDRIter() << "," << rb.xMin() << "," << rb.yMin() << "," << xDim << ","
+      << yDim << "," << zDim << "," << net->getFrNet()->getName() << "," << searchIdx
+      << "," << found << "," << n << "," << uniq << ","
+      << (n ? x1 - x0 + 1 : 0) << "," << (n ? y1 - y0 + 1 : 0) << ","
+      << (n ? z1 - z0 + 1 : 0) << "," << box << "," << layerBox << "," << rowSpan
+      << "," << rows.size();
+  for (size_t t = 0; t < std::size(tiles); ++t) {
+    out << "," << tileCnt[t] << "," << tileCost[t];
+  }
+  out << "\n";
 }
 
 }  // namespace drt

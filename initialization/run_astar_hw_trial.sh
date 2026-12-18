@@ -3,7 +3,7 @@
 # on one prepared design, optionally next to a CPU-only baseline run.
 #
 #   initialization/run_astar_hw_trial.sh [--baseline] [--no-trial] \
-#       [--commit] [--cpu-threads "1 8 ..."] \
+#       [--commit] [--session] [--cpu-threads "1 8 ..."] \
 #       [--platform nangate45|asap7|sky130|ispd18] [--design gcd] \
 #       [--threads 1] [--baseline-threads N] [--out DIR]
 #
@@ -11,6 +11,9 @@
 # maze search (DRT_ASTAR_HW_MODE=commit): every search's accelerator path is
 # committed when valid, the CPU path otherwise; the CPU does everything else
 # (rip-up, DRC, patches, DB update). Results in <out>/commit.
+# --session (with --commit) keeps one accelerator simulation per worker box
+# (DRT_ASTAR_HW_SESSION, tests/hw_session.py: net_ctrl takes each search's
+# node-memory changes, sources and settings) instead of one per search.
 # --cpu-threads runs the same inputs CPU-only at each thread count
 # (<out>/cpu_t<N>, DRT_ASTAR_HW_MODE=record) for timing and quality.
 # --platform ispd18 reads src/drt/test/testcase/<design>/<design>.input.{lef,
@@ -51,6 +54,7 @@ out=""
 baseline=0
 trial=1
 commit=0
+session=0
 cpu_threads=""
 while (($#)); do
   case "$1" in
@@ -62,8 +66,9 @@ while (($#)); do
     --baseline) baseline=1 ;;
     --no-trial) trial=0 ;;
     --commit) commit=1 ;;
+    --session) session=1 ;;
     --cpu-threads) cpu_threads=$2; shift ;;
-    -h|--help) sed -n '2,41p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,44p' "$0"; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
   shift
@@ -104,6 +109,11 @@ for f in "$tech_lef" "$input_def" "$input_guide"; do
   [[ -f "$f" ]] || { echo "Missing $f ($missing_hint)" >&2; exit 1; }
 done
 
+session_cmd=""
+if ((session)); then
+  session_cmd="python3 $accel/tests/hw_session.py --cache $out/simv_cache"
+fi
+
 # One TritonRoute run. $1 = label, $2 = output dir, $3 = trial|record,
 # $4 = thread count.
 run_drt() {
@@ -119,6 +129,7 @@ run_drt() {
     DRT_ASTAR_HW_MODE="$mode" \
     DRT_ASTAR_HW_RUN_ID="$label" \
     DRT_ASTAR_HW_CMD="python3 $accel/tests/hw_job.py --cache $out/simv_cache" \
+    DRT_ASTAR_HW_SESSION="$session_cmd" \
     DRT_THREADS="$threads" \
     DRT_VERBOSE="${DRT_VERBOSE:-1}" \
     DRT_TECH_LEF="$tech_lef" \

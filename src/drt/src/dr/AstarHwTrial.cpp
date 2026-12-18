@@ -4,6 +4,8 @@
 #include "dr/AstarHwTrial.h"
 
 #include <algorithm>
+#include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -18,8 +20,15 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
+
+#include <fcntl.h>
+#include <spawn.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include "db/drObj/drNet.h"
 #include "db/drObj/drShape.h"
@@ -98,6 +107,9 @@ Config loadConfig()
     std::strftime(buf, sizeof(buf), "%Y%m%d_%H%M%S", std::localtime(&now));
     c.runId = buf;
   }
+  c.sessionCmd = envString("DRT_ASTAR_HW_SESSION");
+  c.sessionMaxCycles = envInt("DRT_ASTAR_HW_MAX_CYCLES", 20000000);
+  c.sessionModeB = envString("DRT_ASTAR_HW_SESSION_MODE") == "b";
   const std::string convert = envString("DRT_ASTAR_HW_CONVERT");
   c.writeMem = convert != "python";
   c.writeDumps = convert == "python" || convert == "both";
@@ -866,6 +878,293 @@ void endIteration(const frDesign* design,
                   double iterWallMs)
 {
   Recorder::get().iteration(design, iter, threads, iterWallMs);
+}
+
+namespace {
+
+// The node-memory images writeHwMem() wrote, in net_tb's LOAD order: main
+// even/odd, secondary even/odd; one hex word per element, comments dropped.
+const char* const kSessionMems[4] = {"gg_nodes_even.mem",
+                                     "gg_nodes_odd.mem",
+                                     "gg_nodes_secondary_even.mem",
+                                     "gg_nodes_secondary_odd.mem"};
+
+// Mode B: a packed word without its src/dst bits (main: bits 22-23 of each
+// 24-bit node, the top two bits of hex digits 5, 11, 17 from the right;
+// secondary: bit 0 of each 12-bit node, hex digits 0, 3, ..., 15).
+std::string maskSrcDst(int mem, std::string w)
+{
+  const bool secondary = mem >= 2;
+  const int step = secondary ? 3 : 6;
+  const int first = secondary ? 0 : 5;
+  const int clear = secondary ? 0x1 : 0xC;
+  for (int d = first; d < static_cast<int>(w.size()); d += step) {
+    char& c = w[w.size() - 1 - d];
+    const int v = std::stoi(std::string(1, c), nullptr, 16) & ~clear;
+    c = "0123456789abcdef"[v];
+  }
+  return w;
+}
+
+bool readMemWords(const std::string& path, std::vector<std::string>& words)
+{
+  std::ifstream in(path);
+  if (!in) {
+    return false;
+  }
+  words.clear();
+  std::string line;
+  while (std::getline(in, line)) {
+    const size_t c = line.find("//");
+    if (c != std::string::npos) {
+      line.resize(c);
+    }
+    const size_t b = line.find_first_not_of(" \t\r");
+    if (b == std::string::npos) {
+      continue;
+    }
+    const size_t e = line.find_last_not_of(" \t\r");
+    words.push_back(line.substr(b, e - b + 1));
+  }
+  return true;
+}
+
+}  // namespace
+
+std::string Session::start(const std::string& sessionDir,
+                           const std::string& jobDir)
+{
+  dir_ = sessionDir;
+  std::error_code ec;
+  std::filesystem::create_directories(dir_, ec);
+  for (int m = 0; m < 4; ++m) {
+    if (!readMemWords(memDir(jobDir) + "/" + kSessionMems[m], words_[m])) {
+      return "no_images";
+    }
+    if (config().sessionModeB) {
+      for (std::string& w : words_[m]) {
+        w = maskSrcDst(m, w);
+      }
+    }
+  }
+  const std::string cmdPath = dir_ + "/cmd.fifo";
+  const std::string respPath = dir_ + "/resp.fifo";
+  for (const std::string* p : {&cmdPath, &respPath}) {
+    ::unlink(p->c_str());
+    if (::mkfifo(p->c_str(), 0600) != 0) {
+      return "mkfifo";
+    }
+  }
+  // The reply pipe is open for reading before the simulator opens it for
+  // writing, so its open never waits on this process.
+  const int respFd
+      = ::open(respPath.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+  if (respFd < 0) {
+    return "open_resp";
+  }
+  const std::string cmd = config().sessionCmd + " --dir " + shellQuote(dir_)
+                          + " --mem " + shellQuote(memDir(jobDir)) + " --cmd "
+                          + shellQuote(cmdPath) + " --resp "
+                          + shellQuote(respPath)
+                          + (config().sessionModeB ? " --mask-srcdst" : "")
+                          + " > "
+                          + shellQuote(dir_ + "/session.log") + " 2>&1";
+  const char* argv[] = {"/bin/sh", "-c", cmd.c_str(), nullptr};
+  pid_t pid;
+  if (::posix_spawn(
+          &pid, "/bin/sh", nullptr, nullptr, const_cast<char**>(argv), environ)
+      != 0) {
+    ::close(respFd);
+    return "spawn";
+  }
+  pid_ = pid;
+  // The command pipe opens once the simulator opens it for reading (after
+  // a compile, if this params.sv is new); give up if the session exits first.
+  int cmdFd = -1;
+  while (cmdFd < 0) {
+    cmdFd = ::open(cmdPath.c_str(), O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+    if (cmdFd >= 0) {
+      break;
+    }
+    int status;
+    if (errno != ENXIO || ::waitpid(pid_, &status, WNOHANG) == pid_) {
+      pid_ = -1;
+      ::close(respFd);
+      return "exited";
+    }
+    ::usleep(20000);
+  }
+  ::fcntl(cmdFd, F_SETFL, ::fcntl(cmdFd, F_GETFL) & ~O_NONBLOCK);
+  ::fcntl(respFd, F_SETFL, ::fcntl(respFd, F_GETFL) & ~O_NONBLOCK);
+  cmd_ = ::fdopen(cmdFd, "w");
+  resp_ = ::fdopen(respFd, "r");
+  return "";
+}
+
+void Session::dropNet()
+{
+  netEnd_ = true;
+}
+
+HwResult Session::run(const std::string& jobDir, const std::string& net)
+{
+  HwResult res;
+  if (!ok()) {
+    res.status = "session_down";
+    return res;
+  }
+  const auto t0 = std::chrono::steady_clock::now();
+  const bool modeB = config().sessionModeB;
+  const std::string mem = memDir(jobDir);
+  std::string text;
+  if (modeB && (net != net_ || netEnd_)) {
+    if (!net_.empty()) {
+      text += "NETEND\n";
+    }
+    net_ = net;
+    netSrcs_.clear();
+    netEnd_ = false;
+  }
+  for (int m = 0; m < 4; ++m) {
+    std::vector<std::string> words;
+    if (!readMemWords(mem + "/" + kSessionMems[m], words)
+        || words.size() != words_[m].size()) {
+      res.status = "session_image";
+      return res;
+    }
+    if (modeB) {
+      for (std::string& w : words) {
+        w = maskSrcDst(m, w);
+      }
+    }
+    for (size_t a = 0; a < words.size(); ++a) {
+      if (words[a] != words_[m][a]) {
+        text += "LOAD " + std::to_string(m / 2) + " " + std::to_string(m % 2)
+                + " " + std::to_string(a) + " " + words[a] + "\n";
+        ++loadWords_;
+      }
+    }
+    words_[m].swap(words);
+  }
+  // sources and destinations, address order (writeHwMem's scan)
+  using Node = std::tuple<int, int, int>;
+  std::vector<Node> srcs;
+  std::set<Node> dsts;
+  {
+    std::ifstream pins(mem + "/src_dst_pins.txt");
+    std::string line;
+    while (std::getline(pins, line)) {
+      std::istringstream ls(line);
+      std::string tag;
+      int x, y, z;
+      if (ls >> tag >> x >> y >> z) {
+        if (tag == "src") {
+          srcs.emplace_back(x, y, z);
+        } else if (tag == "dst") {
+          dsts.emplace(x, y, z);
+        }
+      }
+    }
+  }
+  auto node = [](const Node& n) {
+    return std::to_string(std::get<0>(n)) + " "
+           + std::to_string(std::get<1>(n)) + " "
+           + std::to_string(std::get<2>(n));
+  };
+  if (modeB) {
+    for (const Node& d : dsts) {
+      if (netDsts_.count(d) == 0) {
+        text += "NETDST " + node(d) + " 1\n";
+      }
+    }
+    for (const Node& d : netDsts_) {
+      if (dsts.count(d) == 0) {
+        text += "NETDST " + node(d) + " 0\n";
+      }
+    }
+    netDsts_ = dsts;
+    for (const Node& n : srcs) {
+      if (netSrcs_.insert(n).second) {
+        text += "SRC " + node(n) + " 1\n";
+      }
+    }
+  } else {
+    text += "SRCRESET\n";
+    for (const Node& n : srcs) {
+      text += "SRC " + node(n) + "\n";
+    }
+  }
+  text += "CFG " + mem + "/search_cfg.txt\n";
+  text += "GO " + std::to_string(config().sessionMaxCycles) + " " + jobDir
+          + (modeB ? " 1" : " 0") + "\n";
+  if (std::fwrite(text.data(), 1, text.size(), cmd_) != text.size()
+      || std::fflush(cmd_) != 0) {
+    res.status = "session_write";
+    stop();
+    return res;
+  }
+  char* buf = nullptr;
+  size_t cap = 0;
+  const ssize_t n = ::getline(&buf, &cap, resp_);
+  std::string line = n > 0 ? std::string(buf, n) : "";
+  std::free(buf);
+  // tag status cycles nodes cost wirelength path_len path
+  std::istringstream ls(line);
+  std::string tag;
+  int64_t pathLen = 0;
+  if (!(ls >> tag >> res.status >> res.cycles >> res.nodes >> res.cost
+        >> res.wirelength >> pathLen)
+      || tag != jobDir) {
+    res = HwResult();
+    res.status = "session_reply";
+    stop();
+    return res;
+  }
+  std::string rest;
+  std::getline(ls, rest);
+  std::replace(rest.begin(), rest.end(), ';', ' ');
+  std::istringstream ps(rest);
+  int x, y, z;
+  while (ps >> x >> y >> z) {
+    res.path.emplace_back(x, y, z);
+  }
+  if (static_cast<int64_t>(res.path.size()) != pathLen) {
+    res.status = "session_reply";
+  }
+  if (modeB) {
+    // the walk-back made every path node but the last (a source) a net source
+    for (size_t i = 0; i + 1 < res.path.size(); ++i) {
+      netSrcs_.emplace(res.path[i].x(), res.path[i].y(), res.path[i].z());
+    }
+  }
+  res.simS = std::chrono::duration<double>(std::chrono::steady_clock::now()
+                                           - t0)
+                 .count();
+  res.jobS = res.simS;
+  return res;
+}
+
+void Session::stop()
+{
+  if (cmd_ != nullptr) {
+    std::fputs("QUIT\n", cmd_);
+    std::fclose(cmd_);
+    cmd_ = nullptr;
+  }
+  if (resp_ != nullptr) {
+    std::fclose(resp_);
+    resp_ = nullptr;
+  }
+  if (pid_ > 0) {
+    int status;
+    ::waitpid(pid_, &status, 0);
+    pid_ = -1;
+  }
+}
+
+Session::~Session()
+{
+  stop();
 }
 
 }  // namespace drt::astar_hw

@@ -106,6 +106,15 @@ class FlexGridGraph
                          const FlexMazeIdx& dstMazeIdx1,
                          const FlexMazeIdx& dstMazeIdx2,
                          bool routeWithJumpers) const;
+  // The accelerator's 24-bit main node word of node idx (the layout
+  // writeHwMem() writes: flags, cost-nonzero bits, guide, src, dst).
+  uint32_t hwNodeWord(frMIdx idx) const;
+  // hwNodeWord() of every node, canonical addr (z * yDim + y) * xDim + x.
+  void hwNodeImage(std::vector<uint32_t>& words) const;
+  // DRT_HW_CLEAR_STATS: when set, search() appends every closed-bit write
+  // (setPrevAstarNodeDir at the backtrace tail) here; first is true when the
+  // node was not closed before. Measurement only.
+  std::vector<std::pair<FlexMazeIdx, bool>>* closedLog_{nullptr};
 
   // unsafe access, no check
   bool isBlocked(frMIdx x, frMIdx y, frMIdx z, frDirEnum dir) const

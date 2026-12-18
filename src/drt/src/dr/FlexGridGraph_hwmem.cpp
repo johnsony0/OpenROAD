@@ -85,6 +85,57 @@ std::string memHeader(const std::string& name,
 
 }  // namespace
 
+uint32_t FlexGridGraph::hwNodeWord(frMIdx idx) const
+{
+  const Node& n = nodes_[idx];
+  uint32_t w = static_cast<uint32_t>(n.hasEastEdge)
+               | static_cast<uint32_t>(n.hasNorthEdge) << 1
+               | static_cast<uint32_t>(n.hasUpEdge) << 2
+               | static_cast<uint32_t>(n.isBlockedEast) << 3
+               | static_cast<uint32_t>(n.isBlockedNorth) << 4
+               | static_cast<uint32_t>(n.isBlockedUp) << 5
+               | static_cast<uint32_t>(n.hasSpecialVia) << 6
+               | static_cast<uint32_t>(n.overrideShapeCostVia) << 7
+               | static_cast<uint32_t>(n.hasGridCostEast) << 8
+               | static_cast<uint32_t>(n.hasGridCostNorth) << 9
+               | static_cast<uint32_t>(n.hasGridCostUp) << 10
+               | static_cast<uint32_t>(n.hasApCostEast) << 11
+               | static_cast<uint32_t>(n.hasApCostNorth) << 12
+               | static_cast<uint32_t>(n.hasApCostUp) << 13
+               | static_cast<uint32_t>(n.routeShapeCostPlanar != 0) << 14
+               | static_cast<uint32_t>(n.routeShapeCostVia != 0) << 15
+               | static_cast<uint32_t>(n.markerCostPlanar != 0) << 16
+               | static_cast<uint32_t>(n.markerCostVia != 0) << 17
+               | static_cast<uint32_t>(n.fixedShapeCostVia != 0) << 18
+               | static_cast<uint32_t>(n.fixedShapeCostPlanarHorz != 0) << 19
+               | static_cast<uint32_t>(n.fixedShapeCostPlanarVert != 0) << 20;
+  if (guides_[idx]) {
+    w |= 1u << kGuideBit;
+  }
+  if (srcs_[idx]) {
+    w |= 1u << kSrcBit;
+  }
+  if (dsts_[idx]) {
+    w |= 1u << kDstBit;
+  }
+  return w;
+}
+
+void FlexGridGraph::hwNodeImage(std::vector<uint32_t>& words) const
+{
+  frMIdx xDim, yDim, zDim;
+  getDim(xDim, yDim, zDim);
+  words.resize(static_cast<size_t>(xDim) * yDim * zDim);
+  size_t addr = 0;
+  for (frMIdx z = 0; z < zDim; ++z) {
+    for (frMIdx y = 0; y < yDim; ++y) {
+      for (frMIdx x = 0; x < xDim; ++x, ++addr) {
+        words[addr] = hwNodeWord(getIdx(x, y, z));
+      }
+    }
+  }
+}
+
 std::string FlexGridGraph::writeHwMem(const std::string& dir,
                                       const FlexMazeIdx& dstMazeIdx1,
                                       const FlexMazeIdx& dstMazeIdx2,
@@ -137,37 +188,11 @@ std::string FlexGridGraph::writeHwMem(const std::string& dir,
             || n.fixedShapeCostPlanarVertNDR) {
           return "ndr_cost_fields";
         }
-        uint32_t w
-            = static_cast<uint32_t>(n.hasEastEdge)
-              | static_cast<uint32_t>(n.hasNorthEdge) << 1
-              | static_cast<uint32_t>(n.hasUpEdge) << 2
-              | static_cast<uint32_t>(n.isBlockedEast) << 3
-              | static_cast<uint32_t>(n.isBlockedNorth) << 4
-              | static_cast<uint32_t>(n.isBlockedUp) << 5
-              | static_cast<uint32_t>(n.hasSpecialVia) << 6
-              | static_cast<uint32_t>(n.overrideShapeCostVia) << 7
-              | static_cast<uint32_t>(n.hasGridCostEast) << 8
-              | static_cast<uint32_t>(n.hasGridCostNorth) << 9
-              | static_cast<uint32_t>(n.hasGridCostUp) << 10
-              | static_cast<uint32_t>(n.hasApCostEast) << 11
-              | static_cast<uint32_t>(n.hasApCostNorth) << 12
-              | static_cast<uint32_t>(n.hasApCostUp) << 13
-              | static_cast<uint32_t>(n.routeShapeCostPlanar != 0) << 14
-              | static_cast<uint32_t>(n.routeShapeCostVia != 0) << 15
-              | static_cast<uint32_t>(n.markerCostPlanar != 0) << 16
-              | static_cast<uint32_t>(n.markerCostVia != 0) << 17
-              | static_cast<uint32_t>(n.fixedShapeCostVia != 0) << 18
-              | static_cast<uint32_t>(n.fixedShapeCostPlanarHorz != 0) << 19
-              | static_cast<uint32_t>(n.fixedShapeCostPlanarVert != 0) << 20;
-        if (guides_[idx]) {
-          w |= 1u << kGuideBit;
-        }
+        const uint32_t w = hwNodeWord(idx);
         if (srcs_[idx]) {
-          w |= 1u << kSrcBit;
           srcs.emplace_back(x, y, z);
         }
         if (dsts_[idx]) {
-          w |= 1u << kDstBit;
           dsts.emplace_back(x, y, z);
         }
         words[addr] = w;
